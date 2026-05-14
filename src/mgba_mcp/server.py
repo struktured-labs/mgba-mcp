@@ -186,7 +186,7 @@ async def list_tools() -> list[Tool]:
                     },
                     "script": {
                         "type": "string",
-                        "description": "Lua script to execute. Use emu:quit() to exit. Write JSON to 'output.json' for structured data.",
+                        "description": "Lua script to execute. IMPORTANT: The script must write a DONE marker file when complete: `local f = io.open('DONE', 'w'); if f then f:write('OK'); f:close() end`. Do NOT rely on emu:quit() as it's unreliable. Write JSON to 'output.json' for structured data. Use emu:screenshot('screenshot.png') to capture the screen.",
                     },
                     "savestate_path": {
                         "type": "string",
@@ -256,6 +256,61 @@ async def list_tools() -> list[Tool]:
                     },
                 },
                 "required": ["rom_path", "pattern"],
+            },
+        ),
+        Tool(
+            name="mgba_run_sequence",
+            description="Run ROM for multiple frames with periodic screenshots, optional button inputs, and savestate creation. Perfect for stability testing, gameplay automation, and building test save state libraries.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "rom_path": {
+                        "type": "string",
+                        "description": "Path to the ROM file",
+                    },
+                    "frames": {
+                        "type": "integer",
+                        "description": "Total frames to run (default: 300, ~5 seconds)",
+                        "default": 300,
+                    },
+                    "capture_every": {
+                        "type": "integer",
+                        "description": "Capture screenshot every N frames (default: 30, ~2 per second)",
+                        "default": 30,
+                    },
+                    "inputs": {
+                        "type": "array",
+                        "description": "Button input events: [{\"frame\": 30, \"keys\": [\"START\"]}, ...]. Valid keys: UP, DOWN, LEFT, RIGHT, A, B, START, SELECT, L, R. Keys are held for 5 frames then released.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "frame": {
+                                    "type": "integer",
+                                    "description": "Frame number to press the button(s)",
+                                },
+                                "keys": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Keys to press at this frame",
+                                },
+                            },
+                        },
+                    },
+                    "savestate_path": {
+                        "type": "string",
+                        "description": "Optional savestate to load at start",
+                    },
+                    "create_savestate_path": {
+                        "type": "string",
+                        "description": "Optional path to create a new savestate at the end. Use this to build test save state libraries by playing to specific points.",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (default: 60)",
+                        "default": 60,
+                    },
+                },
+                "required": ["rom_path"],
             },
         ),
     ]
@@ -600,6 +655,59 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent | 
             result_content.append(TextContent(type="text", text=f"Invalid hex pattern: {e}"))
         except Exception as e:
             result_content.append(TextContent(type="text", text=f"Error: {e}"))
+
+    elif name == "mgba_run_sequence":
+        result = emu.run_sequence(
+            rom_path=arguments["rom_path"],
+            frames=arguments.get("frames", 300),
+            capture_every=arguments.get("capture_every", 30),
+            inputs=arguments.get("inputs"),
+            savestate_path=arguments.get("savestate_path"),
+            create_savestate_path=arguments.get("create_savestate_path"),
+            timeout=arguments.get("timeout", 60),
+        )
+
+        if result.success and result.data:
+            lines = ["Sequence capture completed:"]
+            lines.append(f"  Frames run: {result.data.get('frame_count', 'N/A')}")
+            lines.append(f"  Freeze detected: {result.data.get('freeze_detected', False)}")
+            lines.append(f"  Frames without OAM change: {result.data.get('frames_without_change', 0)}")
+            lines.append(f"  Screenshots captured: {len(result.data.get('screenshots', []))}")
+
+            # Report savestate creation
+            if result.data.get('savestate_created'):
+                lines.append(f"  Savestate created: {result.data.get('savestate_path', 'yes')}")
+            elif arguments.get("create_savestate_path"):
+                lines.append(f"  Savestate creation: FAILED")
+
+            # Show OAM summary
+            oam_snapshots = result.data.get("oam_snapshots", [])
+            if oam_snapshots:
+                lines.append(f"\nOAM snapshots ({len(oam_snapshots)} captures):")
+                for i, oam in enumerate(oam_snapshots[:3]):  # Show first 3
+                    lines.append(f"  Capture {i+1}: {len(oam)} visible sprites")
+                if len(oam_snapshots) > 3:
+                    lines.append(f"  ... and {len(oam_snapshots) - 3} more")
+
+            result_content.append(TextContent(type="text", text="\n".join(lines)))
+
+            # Return final screenshot as image
+            if result.screenshot:
+                result_content.append(ImageContent(
+                    type="image",
+                    data=base64.b64encode(result.screenshot).decode(),
+                    mimeType="image/png",
+                ))
+
+            # Also return all captured screenshots
+            for i, screenshot_b64 in enumerate(result.data.get("screenshots", [])[:5]):  # Limit to 5
+                result_content.append(ImageContent(
+                    type="image",
+                    data=screenshot_b64,
+                    mimeType="image/png",
+                ))
+        else:
+            result_content.append(TextContent(type="text", text=f"Error: {result.error}"))
 
     else:
         result_content.append(TextContent(type="text", text=f"Unknown tool: {name}"))

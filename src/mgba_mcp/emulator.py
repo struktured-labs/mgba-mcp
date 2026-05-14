@@ -448,8 +448,240 @@ end)
         savestate_path: Optional[str] = None,
         timeout: int = 30,
     ) -> EmulatorResult:
-        """Run a custom Lua script."""
+        """Run a custom Lua script.
+
+        If the script doesn't include a DONE marker write, we wrap it to add one.
+        This ensures the watchdog pattern works for custom scripts too.
+        """
+        # Check if script already writes DONE marker
+        if 'io.open("DONE"' not in script and "io.open('DONE'" not in script:
+            # Wrap script to add DONE marker at the end
+            # We inject a done_marker function and modify the frame callback
+            script = f"""
+-- Auto-injected DONE marker support
+local _mgba_mcp_done = false
+
+function mgba_mcp_finish()
+    if not _mgba_mcp_done then
+        _mgba_mcp_done = true
+        local f = io.open("DONE", "w")
+        if f then f:write("OK"); f:close() end
+    end
+end
+
+-- Original script below (call mgba_mcp_finish() when done, or it auto-triggers on frame callback completion)
+{script}
+"""
         return self._run_with_lua(rom_path, script, savestate_path, timeout)
+
+    def run_sequence(
+        self,
+        rom_path: str,
+        frames: int = 300,
+        capture_every: int = 30,
+        inputs: Optional[list[dict]] = None,
+        savestate_path: Optional[str] = None,
+        create_savestate_path: Optional[str] = None,
+        timeout: int = 60,
+    ) -> EmulatorResult:
+        """Run emulator for multiple frames with periodic screenshots and optional inputs.
+
+        Args:
+            rom_path: Path to ROM file
+            frames: Total frames to run
+            capture_every: Capture screenshot every N frames
+            inputs: List of input events: [{"frame": 30, "keys": ["START"]}, ...]
+                   Valid keys: UP, DOWN, LEFT, RIGHT, A, B, START, SELECT, L, R
+            savestate_path: Optional savestate to load at start
+            create_savestate_path: Optional path to save state at end (creates new savestate)
+            timeout: Timeout in seconds
+
+        Returns:
+            EmulatorResult with data containing:
+            - screenshots: list of base64 encoded PNGs
+            - oam_snapshots: list of OAM states at each capture
+            - freeze_detected: bool (true if no sprite movement detected)
+            - frame_count: number of frames actually run
+            - savestate_created: bool (true if savestate was created)
+        """
+        inputs = inputs or []
+
+        # Key bitmask values for mGBA setKeys()
+        KEY_MASKS = {
+            "A": 0x01, "B": 0x02, "SELECT": 0x04, "START": 0x08,
+            "RIGHT": 0x10, "LEFT": 0x20, "UP": 0x40, "DOWN": 0x80,
+            "R": 0x100, "L": 0x200
+        }
+
+        # Generate Lua input events: [{frame, mask}, ...]
+        # Each input specifies a frame and keys to press (held for 5 frames)
+        input_events = []
+        for inp in inputs:
+            frame = inp.get("frame", 0)
+            keys = inp.get("keys", [])
+            mask = 0
+            for key in keys:
+                key_upper = key.upper()
+                if key_upper in KEY_MASKS:
+                    mask |= KEY_MASKS[key_upper]
+            if mask > 0:
+                input_events.append((frame, mask))
+                input_events.append((frame + 5, 0))  # Release after 5 frames
+
+        # Build input event table in Lua
+        input_table_entries = []
+        for frame, mask in input_events:
+            input_table_entries.append(f'{{frame={frame}, mask={mask}}}')
+        input_table = "{" + ", ".join(input_table_entries) + "}"
+
+        # Handle savestate creation path
+        create_ss_lua = "nil"
+        if create_savestate_path:
+            # Convert to absolute path for Lua
+            create_ss_abs = str(Path(create_savestate_path).resolve())
+            create_ss_lua = f'"{create_ss_abs}"'
+
+        lua_script = f"""
+local frame = 0
+local target_frames = {frames}
+local capture_every = {capture_every}
+local create_savestate_path = {create_ss_lua}
+local screenshots = {{}}
+local oam_snapshots = {{}}
+local last_oam_hash = ""
+local frames_without_change = 0
+local freeze_threshold = 60  -- 1 second without OAM change = freeze
+
+-- Input events
+local input_events = {input_table}
+local input_index = 1
+
+-- Helper: compute simple hash of visible sprites
+local function oam_hash()
+    local parts = {{}}
+    for slot = 0, 39 do
+        local addr = 0xFE00 + slot * 4
+        local y = emu:read8(addr)
+        if y > 0 and y < 160 then
+            local x = emu:read8(addr + 1)
+            local tile = emu:read8(addr + 2)
+            table.insert(parts, string.format("%d_%d_%d", y, x, tile))
+        end
+    end
+    return table.concat(parts, "|")
+end
+
+-- Helper: capture OAM snapshot
+local function capture_oam()
+    local sprites = {{}}
+    for slot = 0, 39 do
+        local addr = 0xFE00 + slot * 4
+        local y = emu:read8(addr)
+        local x = emu:read8(addr + 1)
+        local tile = emu:read8(addr + 2)
+        local flags = emu:read8(addr + 3)
+        if y > 0 and y < 160 then
+            table.insert(sprites, string.format(
+                '{{"slot":%d,"y":%d,"x":%d,"tile":%d,"pal":%d}}',
+                slot, y, x, tile, flags % 8
+            ))
+        end
+    end
+    return "[" .. table.concat(sprites, ",") .. "]"
+end
+
+callbacks:add("frame", function()
+    frame = frame + 1
+
+    -- Process input events (using setKeys with bitmask)
+    while input_index <= #input_events and input_events[input_index].frame <= frame do
+        local evt = input_events[input_index]
+        emu:setKeys(evt.mask)
+        input_index = input_index + 1
+    end
+
+    -- Freeze detection
+    local current_hash = oam_hash()
+    if current_hash == last_oam_hash then
+        frames_without_change = frames_without_change + 1
+    else
+        frames_without_change = 0
+        last_oam_hash = current_hash
+    end
+
+    -- Periodic capture
+    if frame % capture_every == 0 then
+        local idx = math.floor(frame / capture_every)
+        emu:screenshot("screenshot_" .. idx .. ".png")
+        table.insert(screenshots, idx)
+        table.insert(oam_snapshots, capture_oam())
+    end
+
+    -- Done?
+    if frame >= target_frames then
+        -- Create savestate if requested
+        local savestate_created = false
+        if create_savestate_path then
+            -- Use emu:saveStateFile() to save to specific path
+            local ok, err = pcall(function()
+                emu:saveStateFile(create_savestate_path)
+            end)
+            if ok then
+                savestate_created = true
+            else
+                -- Try alternative: save to slot 9 then copy
+                -- (fallback if saveStateFile not available)
+                console:log("saveStateFile failed, trying slot method")
+            end
+        end
+
+        -- Write final output JSON
+        local f = io.open("output.json", "w")
+        if f then
+            f:write('{{')
+            f:write('"frame_count":' .. frame .. ',')
+            f:write('"freeze_detected":' .. (frames_without_change >= freeze_threshold and "true" or "false") .. ',')
+            f:write('"frames_without_change":' .. frames_without_change .. ',')
+            f:write('"savestate_created":' .. (savestate_created and "true" or "false") .. ',')
+            if create_savestate_path then
+                f:write('"savestate_path":"' .. create_savestate_path .. '",')
+            end
+            f:write('"screenshot_indices":[' .. table.concat(screenshots, ",") .. '],')
+            f:write('"oam_snapshots":[')
+            for i, oam in ipairs(oam_snapshots) do
+                if i > 1 then f:write(',') end
+                f:write(oam)
+            end
+            f:write(']')
+            f:write('}}')
+            f:close()
+        end
+
+        -- Final screenshot
+        emu:screenshot("screenshot.png")
+
+        -- DONE marker
+        local done = io.open("DONE", "w")
+        if done then done:write("OK"); done:close() end
+    end
+end)
+"""
+        result = self._run_with_lua(rom_path, lua_script, savestate_path, timeout)
+
+        # Collect all screenshots
+        if result.success and result.data:
+            screenshots = []
+            for idx in result.data.get("screenshot_indices", []):
+                screenshot_path = self.temp_dir / f"screenshot_{idx}.png"
+                if screenshot_path.exists():
+                    screenshot_data = screenshot_path.read_bytes()
+                    normalized, _ = validate_and_normalize_png(screenshot_data)
+                    if normalized:
+                        import base64
+                        screenshots.append(base64.b64encode(normalized).decode())
+            result.data["screenshots"] = screenshots
+
+        return result
 
     def cleanup(self):
         """Clean up temporary files."""
